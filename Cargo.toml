@@ -1,0 +1,12 @@
+[package]
+name = "matsu"
+version = "0.1.0"
+edition = "2021"
+description = "Zero-dependency Rust rewrite of bonsai: Git worktree manager, APFS CoW cache, slim iOS/Android simulators, and unified UI automation powered by yubi."
+license = "MIT"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true
