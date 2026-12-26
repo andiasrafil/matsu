@@ -397,6 +397,36 @@ fn cmd_sim_slim(args: &[String]) {
     let keep = keep.or_else(|| cfg.get("sim", "slim_keep").map(|s| s.to_string()));
     let list_file = list_file.or_else(|| cfg.get("sim", "slim_list").map(|s| s.to_string()));
     let enable = action == "on";
+    let mut profile = "yubi".to_string();
+    let mut save_snap: Option<String> = None;
+    let mut j = 1;
+    while j < args.len() {
+        match args[j].as_str() {
+            "--profile" => { if let Some(v) = args.get(j + 1) { profile = v.clone(); } j += 2; }
+            "--save-snapshot" => { save_snap = args.get(j + 1).cloned(); j += 2; }
+            _ => { j += 1; }
+        }
+    }
+
+    // Auto-delegate to `yubi slim` when installed (live bootout, pre-boot plist, RAM delta telemetry)
+    let yubi_candidates = [
+        home_dir().join(".local/bin/yubi").to_string_lossy().to_string(),
+        "yubi".to_string(),
+    ];
+    for bin in &yubi_candidates {
+        if bin == "yubi" || PathBuf::from(bin).exists() {
+            let mut yargs = vec!["slim".to_string(), "-t".into(), target.clone(), "-p".into(), plat.clone(), "--profile".into(), profile.clone()];
+            if !enable { yargs.push("--off".into()); }
+            if !no_reboot && args.iter().any(|a| a == "--reboot") { yargs.push("--reboot".into()); }
+            if dry_run { yargs.push("--dry-run".into()); }
+            if let Some(ref k) = keep { yargs.push("--keep".into()); yargs.push(k.clone()); }
+            if let Some(ref s) = save_snap { yargs.push("--save-snapshot".into()); yargs.push(s.clone()); }
+            if let Ok(st) = Command::new(bin).args(&yargs).status() {
+                if st.success() { return; }
+                if bin != "yubi" { break; }
+            }
+        }
+    }
 
     if plat == "ios" {
         apply_ios_slim(&target, enable, keep.as_deref(), !no_reboot, dry_run);
