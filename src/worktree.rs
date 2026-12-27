@@ -1,18 +1,40 @@
 use std::fs;
 use std::io::{self, Write};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
 
 use crate::config::*;
 
+#[cfg(target_os = "macos")]
+extern "C" {
+    fn clonefile(
+        src: *const std::os::raw::c_char,
+        dst: *const std::os::raw::c_char,
+        flags: u32,
+    ) -> std::os::raw::c_int;
+}
+
 pub fn cow_copy(src: &Path, dest: &Path) -> Result<(), String> {
     if let Some(parent) = dest.parent() {
-        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        if !parent.as_os_str().is_empty() && !parent.exists() {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
     }
     #[cfg(target_os = "macos")]
     {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        if let (Ok(csrc), Ok(cdst)) = (
+            CString::new(src.as_os_str().as_bytes()),
+            CString::new(dest.as_os_str().as_bytes()),
+        ) {
+            // Native APFS clonefile(2) syscall: O(1) metadata clone, ZERO process spawn!
+            if unsafe { clonefile(csrc.as_ptr(), cdst.as_ptr(), 0) } == 0 {
+                return Ok(());
+            }
+        }
         let st = Command::new("cp")
             .args(["-Rc"])
             .arg(src)
@@ -306,6 +328,36 @@ struct WorktreeEntry {
 }
 
 fn list_worktrees_raw(main_root: &Path) -> Vec<WorktreeEntry> {
+    let git_dir = main_root.join(".git");
+    if git_dir.is_dir() {
+        let mut entries = Vec::with_capacity(8);
+        entries.push(WorktreeEntry {
+            path: main_root.to_path_buf(),
+            branch: read_head_branch(&git_dir),
+        });
+        let wt_meta_dir = git_dir.join("worktrees");
+        if let Ok(rd) = fs::read_dir(&wt_meta_dir) {
+            let mut dirs: Vec<PathBuf> = rd.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
+            dirs.sort();
+            for meta in dirs {
+                let Ok(gitdir_txt) = fs::read_to_string(meta.join("gitdir")) else { continue };
+                let p = PathBuf::from(gitdir_txt.trim());
+                let wt_path = if p.file_name().and_then(|s| s.to_str()) == Some(".git") {
+                    p.parent().unwrap_or(&p).to_path_buf()
+                } else {
+                    p
+                };
+                if wt_path.exists() {
+                    entries.push(WorktreeEntry {
+                        path: wt_path,
+                        branch: read_head_branch(&meta),
+                    });
+                }
+            }
+        }
+        return entries;
+    }
+
     let out = run_git_capture(Some(main_root), &["worktree", "list", "--porcelain"]).unwrap_or_default();
     let mut entries = Vec::new();
     let mut cur_path: Option<PathBuf> = None;
@@ -344,8 +396,76 @@ fn find_worktree_path(main_root: &Path, target: &str) -> Option<PathBuf> {
     None
 }
 
+fn resolve_worktree_git_dir(wt_path: &Path) -> Option<PathBuf> {
+    let dot_git = wt_path.join(".git");
+    if dot_git.is_dir() {
+        return Some(dot_git);
+    }
+    if dot_git.is_file() {
+        let txt = fs::read_to_string(&dot_git).ok()?;
+        let raw = txt.trim().strip_prefix("gitdir:")?.trim();
+        let p = PathBuf::from(raw);
+        return Some(if p.is_absolute() { p } else { wt_path.join(p) });
+    }
+    None
+}
+
+/// Pure-Rust Git index v2/v3 fast-path: detects modified or deleted tracked files
+/// via lstat(2) without spawning `git`. Returns `true` only when definitely dirty.
+fn has_modified_tracked_file_fast(wt_path: &Path) -> bool {
+    let Some(git_dir) = resolve_worktree_git_dir(wt_path) else { return false };
+    let Ok(data) = fs::read(git_dir.join("index")) else { return false };
+    if data.len() < 12 || &data[0..4] != b"DIRC" {
+        return false;
+    }
+    let version = u32::from_be_bytes([data[4], data[5], data[6], data[7]]);
+    if version != 2 && version != 3 {
+        return false;
+    }
+    let count = u32::from_be_bytes([data[8], data[9], data[10], data[11]]) as usize;
+    let mut off = 12usize;
+    for _ in 0..count {
+        if off + 62 > data.len() { break; }
+        let entry_start = off;
+        let mtime_sec = u32::from_be_bytes([data[off + 8], data[off + 9], data[off + 10], data[off + 11]]) as i64;
+        let file_size = u32::from_be_bytes([data[off + 36], data[off + 37], data[off + 38], data[off + 39]]) as u64;
+        let flags = u16::from_be_bytes([data[off + 60], data[off + 61]]);
+        let extended = version >= 3 && (flags & 0x4000) != 0;
+        let mut path_off = off + 62;
+        if extended {
+            path_off += 2;
+        }
+        if path_off >= data.len() { break; }
+        let mut path_end = path_off;
+        while path_end < data.len() && data[path_end] != 0 {
+            path_end += 1;
+        }
+        if let Ok(rel) = std::str::from_utf8(&data[path_off..path_end]) {
+            let full = wt_path.join(rel);
+            match fs::symlink_metadata(&full) {
+                Err(_) => return true, // tracked file deleted
+                Ok(md) => {
+                    if md.is_file() && (md.len() != file_size || md.mtime() != mtime_sec) {
+                        if md.len() != file_size {
+                            return true; // definitely modified
+                        }
+                    }
+                }
+            }
+        }
+        // Pad to 8-byte boundary from entry_start (including at least 1 NUL byte)
+        let raw_len = (path_end - entry_start) + 1;
+        let padded = (raw_len + 7) & !7;
+        off = entry_start + padded;
+    }
+    false
+}
+
 fn is_dirty(wt_path: &Path) -> bool {
-    !run_git_capture(Some(wt_path), &["status", "--porcelain"])
+    if has_modified_tracked_file_fast(wt_path) {
+        return true;
+    }
+    !run_git_capture(Some(wt_path), &["status", "--porcelain", "--untracked-files=normal"])
         .unwrap_or_default()
         .is_empty()
 }
@@ -353,6 +473,15 @@ fn is_dirty(wt_path: &Path) -> bool {
 fn is_merged(main_root: &Path, branch: &str, def_branch: &str) -> bool {
     if branch.is_empty() || branch == def_branch || branch == "(detached)" {
         return false;
+    }
+    let git_dir = main_root.join(".git");
+    if let (Some(b_sha), Some(d_sha)) = (
+        read_ref_sha(&git_dir, &format!("refs/heads/{}", branch)),
+        read_ref_sha(&git_dir, &format!("refs/heads/{}", def_branch)),
+    ) {
+        if b_sha == d_sha {
+            return true;
+        }
     }
     Command::new("git")
         .arg("-C")
@@ -365,14 +494,42 @@ fn is_merged(main_root: &Path, branch: &str, def_branch: &str) -> bool {
         .unwrap_or(false)
 }
 
+fn dir_size_bytes(path: &Path) -> u64 {
+    let mut total: u64 = 0;
+    let mut stack: Vec<PathBuf> = vec![path.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(rd) = fs::read_dir(&dir) else { continue };
+        for entry in rd.flatten() {
+            let Ok(ft) = entry.file_type() else { continue };
+            if let Ok(md) = entry.metadata() {
+                total = total.saturating_add(md.blocks().saturating_mul(512));
+            }
+            if ft.is_dir() {
+                stack.push(entry.path());
+            }
+        }
+    }
+    total
+}
+
+fn format_bytes_human(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if b >= GB {
+        format!("{:.1}G", b / GB)
+    } else if b >= MB {
+        format!("{:.1}M", b / MB)
+    } else if b >= KB {
+        format!("{:.0}K", b / KB)
+    } else {
+        format!("{}B", bytes)
+    }
+}
+
 fn du_human(path: &Path) -> String {
-    Command::new("du")
-        .args(["-sh"])
-        .arg(path)
-        .output()
-        .ok()
-        .and_then(|o| String::from_utf8_lossy(&o.stdout).split_whitespace().next().map(|s| s.to_string()))
-        .unwrap_or_else(|| "?".to_string())
+    format_bytes_human(dir_size_bytes(path))
 }
 
 pub fn cmd_worktree_create(args: &[String]) {
@@ -471,7 +628,8 @@ pub fn cmd_worktree_create(args: &[String]) {
     }
 }
 
-pub fn cmd_worktree_list() {
+pub fn cmd_worktree_list(args: &[String]) {
+    let fast = args.iter().any(|a| a == "--fast" || a == "-f");
     require_git_repo();
     let main_root = main_repo_root();
     let cfg = load_config(&main_root);
@@ -496,16 +654,25 @@ pub fn cmd_worktree_list() {
                     } else {
                         compute_workspace_port(cfg_r, &base).to_string()
                     };
-                    let state = if is_dirty(&canon) { "dirty" } else { "clean" }.to_string();
-                    let merged = if is_main {
-                        "-"
-                    } else if is_merged(main_r, &e.branch, def_b) {
-                        "yes"
+                    let (state, merged, size) = if fast {
+                        let st = if has_modified_tracked_file_fast(&canon) { "dirty" } else { "clean" }.to_string();
+                        (st, "-".to_string(), "-".to_string())
                     } else {
-                        "no"
-                    }
-                    .to_string();
-                    let size = du_human(&canon);
+                        thread::scope(|inner| {
+                            let h_dirty = inner.spawn(|| if is_dirty(&canon) { "dirty" } else { "clean" }.to_string());
+                            let h_merged = inner.spawn(|| {
+                                if is_main {
+                                    "-".to_string()
+                                } else if is_merged(main_r, &e.branch, def_b) {
+                                    "yes".to_string()
+                                } else {
+                                    "no".to_string()
+                                }
+                            });
+                            let sz = du_human(&canon);
+                            (h_dirty.join().unwrap(), h_merged.join().unwrap(), sz)
+                        })
+                    };
                     (disp_name, e.branch.clone(), state, merged, port, size, canon.display().to_string())
                 })
             })

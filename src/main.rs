@@ -48,7 +48,7 @@ fn main() {
             let sub_rest = &rest[1..];
             match sub {
                 "create" | "add" => worktree::cmd_worktree_create(sub_rest),
-                "list" | "ls" => worktree::cmd_worktree_list(),
+                "list" | "ls" => worktree::cmd_worktree_list(sub_rest),
                 "path" => worktree::cmd_worktree_path(sub_rest),
                 "port" => worktree::cmd_worktree_port(sub_rest),
                 "run" | "exec" => worktree::cmd_worktree_run(sub_rest),

@@ -1,6 +1,7 @@
 use std::env;
+use std::fmt::Write as FmtWrite;
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{self, BufWriter, Read, Write};
 use std::net::TcpStream;
 use std::path::Path;
 use std::path::PathBuf;
@@ -10,11 +11,11 @@ use crate::config::*;
 
 const DEFAULT_XCTEST_URL: &str = "http://127.0.0.1:8765";
 
-struct UiElement {
-    ref_id: String,
-    role: String,
-    id: String,
-    label: String,
+struct UiElement<'a> {
+    idx: usize,
+    role: &'static str,
+    id: &'a str,
+    label: &'a str,
     bounds: [i32; 4],
     center: [i32; 2],
     enabled: bool,
@@ -46,10 +47,10 @@ fn cache_file(target: &str) -> PathBuf {
     PathBuf::from(format!("/tmp/bonsai-ui-{}.tsv", safe))
 }
 
-fn save_refs(target: &str, elements: &[UiElement]) {
-    let mut out = String::new();
+fn save_refs(target: &str, elements: &[UiElement<'_>]) {
+    let mut out = String::with_capacity(elements.len() * 20);
     for e in elements {
-        out.push_str(&format!("{}\t{}\t{}\n", e.ref_id, e.center[0], e.center[1]));
+        let _ = writeln!(out, "@e{}\t{}\t{}", e.idx, e.center[0], e.center[1]);
     }
     let _ = fs::write(cache_file(target), out);
 }
@@ -76,59 +77,143 @@ fn resolve_coords(target: &str, ref_or_xy: &str) -> (i32, i32) {
     die(&format!("Expected '@eN' ref or 'x,y', got: {}", ref_or_xy));
 }
 
-fn extract_xml_attr<'a>(tag: &'a str, attr: &str) -> &'a str {
-    let needle = format!("{}=\"", attr);
-    if let Some(start) = tag.find(&needle) {
-        let rest = &tag[start + needle.len()..];
-        if let Some(end) = rest.find('"') {
-            return &rest[..end];
+#[inline]
+fn parse_android_bounds_bytes(b: &[u8]) -> Option<[i32; 4]> {
+    let mut nums = [0i32; 4];
+    let mut count = 0usize;
+    let mut i = 0usize;
+    let n = b.len();
+    while i < n && count < 4 {
+        while i < n && !b[i].is_ascii_digit() && b[i] != b'-' {
+            i += 1;
         }
+        if i >= n { break; }
+        let neg = if b[i] == b'-' { i += 1; true } else { false };
+        let start = i;
+        let mut val: i32 = 0;
+        while i < n && b[i].is_ascii_digit() {
+            val = val.wrapping_mul(10).wrapping_add((b[i] - b'0') as i32);
+            i += 1;
+        }
+        if i == start { break; }
+        nums[count] = if neg { -val } else { val };
+        count += 1;
     }
-    ""
-}
-
-fn parse_android_bounds(b: &str) -> Option<[i32; 4]> {
-    let clean = b.replace("][", ",").replace(['[', ']'], "");
-    let nums: Vec<i32> = clean.split(',').filter_map(|s| s.parse().ok()).collect();
-    if nums.len() == 4 && nums[2] > nums[0] && nums[3] > nums[1] {
-        Some([nums[0], nums[1], nums[2], nums[3]])
+    if count == 4 && nums[2] > nums[0] && nums[3] > nums[1] {
+        Some(nums)
     } else {
         None
     }
 }
 
-fn parse_android_xml(xml: &str, interactive_only: bool) -> Vec<UiElement> {
-    let mut elements = Vec::new();
+#[inline]
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return None;
+    }
+    let first = needle[0];
+    let max_start = haystack.len() - needle.len();
+    let mut i = 0;
+    while i <= max_start {
+        if haystack[i] == first && &haystack[i..i + needle.len()] == needle {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn parse_android_xml<'a>(xml: &'a str, interactive_only: bool) -> Vec<UiElement<'a>> {
+    let bytes = xml.as_bytes();
+    let mut elements = Vec::with_capacity(bytes.len() / 200 + 16);
     let mut idx = 1usize;
     let mut pos = 0usize;
-    while let Some(rel) = xml[pos..].find("<node ") {
-        let start = pos + rel;
-        let Some(end_rel) = xml[start..].find('>') else { break };
-        let tag = &xml[start..start + end_rel + 1];
-        pos = start + end_rel + 1;
+    let n = bytes.len();
 
-        let res_id = extract_xml_attr(tag, "resource-id");
-        let short_id = res_id.rsplit('/').next().unwrap_or(res_id);
-        let text = extract_xml_attr(tag, "text");
-        let desc = extract_xml_attr(tag, "content-desc");
-        let cls = extract_xml_attr(tag, "class");
-        let clickable = extract_xml_attr(tag, "clickable") == "true";
-        let focusable = extract_xml_attr(tag, "focusable") == "true";
-        let enabled = extract_xml_attr(tag, "enabled") != "false";
-        let editable = cls.contains("EditText");
-        let Some(b) = parse_android_bounds(extract_xml_attr(tag, "bounds")) else { continue };
+    while pos + 6 < n {
+        let Some(rel) = find_subslice(&bytes[pos..], b"<node ") else { break };
+        let start = pos + rel + 6;
+        let mut end = start;
+        while end < n && bytes[end] != b'>' {
+            end += 1;
+        }
+        if end >= n { break; }
+        pos = end + 1;
 
+        // Single-pass zero-allocation attribute scan across `&bytes[start..end]`
+        let mut res_id: &[u8] = b"";
+        let mut text: &[u8] = b"";
+        let mut desc: &[u8] = b"";
+        let mut cls: &[u8] = b"";
+        let mut bounds_raw: &[u8] = b"";
+        let mut clickable = false;
+        let mut focusable = false;
+        let mut enabled = true;
+
+        let mut p = start;
+        while p < end {
+            while p < end && bytes[p].is_ascii_whitespace() { p += 1; }
+            let k_start = p;
+            while p < end && bytes[p] != b'=' && bytes[p] != b'/' && !bytes[p].is_ascii_whitespace() {
+                p += 1;
+            }
+            let key = &bytes[k_start..p];
+            if p + 1 >= end || bytes[p] != b'=' {
+                p += 1;
+                continue;
+            }
+            p += 1; // skip '='
+            if bytes[p] != b'"' {
+                continue;
+            }
+            p += 1; // skip '"'
+            let v_start = p;
+            while p < end && bytes[p] != b'"' {
+                p += 1;
+            }
+            let val = &bytes[v_start..p];
+            if p < end { p += 1; } // skip closing '"'
+
+            match key {
+                b"bounds" => bounds_raw = val,
+                b"resource-id" => res_id = val,
+                b"text" => text = val,
+                b"content-desc" => desc = val,
+                b"class" => cls = val,
+                b"clickable" => clickable = val == b"true",
+                b"focusable" => focusable = val == b"true",
+                b"enabled" => enabled = val != b"false",
+                _ => {}
+            }
+        }
+
+        let Some(b) = parse_android_bounds_bytes(bounds_raw) else { continue };
+        let short_id = if let Some(slash) = res_id.iter().rposition(|&c| c == b'/') {
+            &res_id[slash + 1..]
+        } else {
+            res_id
+        };
         let label = if !desc.is_empty() { desc } else { text };
+        let editable = find_subslice(cls, b"EditText").is_some();
         let is_inter = clickable || editable || (focusable && (!short_id.is_empty() || !label.is_empty()));
         if interactive_only && !is_inter { continue; }
         if !interactive_only && !(is_inter || !short_id.is_empty() || !label.is_empty()) { continue; }
 
-        let role = if editable { "input" } else if cls.contains("Button") || clickable { "button" } else { "text" };
+        let role = if editable {
+            "input"
+        } else if clickable || find_subslice(cls, b"Button").is_some() {
+            "button"
+        } else {
+            "text"
+        };
+        // Safety: `xml` is valid UTF-8 and quotes (`"`) & `/` are ASCII single-byte boundaries
+        let id_str = std::str::from_utf8(short_id).unwrap_or("");
+        let lbl_str = std::str::from_utf8(label).unwrap_or("");
         elements.push(UiElement {
-            ref_id: format!("@e{}", idx),
-            role: role.to_string(),
-            id: short_id.to_string(),
-            label: label.to_string(),
+            idx,
+            role,
+            id: id_str,
+            label: lbl_str,
             bounds: b,
             center: [(b[0] + b[2]) / 2, (b[1] + b[3]) / 2],
             enabled,
@@ -138,34 +223,60 @@ fn parse_android_xml(xml: &str, interactive_only: bool) -> Vec<UiElement> {
     elements
 }
 
-fn extract_json_str(obj: &str, key: &str) -> String {
-    let needle = format!("\"{}\"", key);
-    if let Some(pos) = obj.find(&needle) {
-        let rest = &obj[pos + needle.len()..];
-        if let Some(colon) = rest.find(':') {
-            let val = rest[colon + 1..].trim_start();
-            if let Some(stripped) = val.strip_prefix('"') {
-                if let Some(end) = stripped.find('"') {
-                    return stripped[..end].to_string();
+fn extract_json_str<'a>(obj: &'a str, key: &str) -> &'a str {
+    let bytes = obj.as_bytes();
+    let k = key.as_bytes();
+    let mut i = 0;
+    while i + k.len() + 2 < bytes.len() {
+        if bytes[i] == b'"' && &bytes[i + 1..i + 1 + k.len()] == k && bytes[i + 1 + k.len()] == b'"' {
+            let mut p = i + 2 + k.len();
+            while p < bytes.len() && bytes[p].is_ascii_whitespace() { p += 1; }
+            if p < bytes.len() && bytes[p] == b':' {
+                p += 1;
+                while p < bytes.len() && bytes[p].is_ascii_whitespace() { p += 1; }
+                if p < bytes.len() && bytes[p] == b'"' {
+                    p += 1;
+                    let s = p;
+                    while p < bytes.len() && bytes[p] != b'"' {
+                        if bytes[p] == b'\\' && p + 1 < bytes.len() { p += 2; } else { p += 1; }
+                    }
+                    return &obj[s..p];
                 }
             }
         }
+        i += 1;
     }
-    String::new()
+    ""
 }
 
 fn extract_json_int(obj: &str, key: &str) -> Option<i32> {
-    let needle = format!("\"{}\"", key);
-    let pos = obj.find(&needle)?;
-    let rest = &obj[pos + needle.len()..];
-    let colon = rest.find(':')?;
-    let val = rest[colon + 1..].trim_start();
-    let num_str: String = val.chars().take_while(|c| c.is_ascii_digit() || *c == '-').collect();
-    num_str.parse::<i32>().ok()
+    let bytes = obj.as_bytes();
+    let k = key.as_bytes();
+    let mut i = 0;
+    while i + k.len() + 2 < bytes.len() {
+        if bytes[i] == b'"' && &bytes[i + 1..i + 1 + k.len()] == k && bytes[i + 1 + k.len()] == b'"' {
+            let mut p = i + 2 + k.len();
+            while p < bytes.len() && bytes[p].is_ascii_whitespace() { p += 1; }
+            if p < bytes.len() && bytes[p] == b':' {
+                p += 1;
+                while p < bytes.len() && bytes[p].is_ascii_whitespace() { p += 1; }
+                let neg = if p < bytes.len() && bytes[p] == b'-' { p += 1; true } else { false };
+                let s = p;
+                let mut v: i32 = 0;
+                while p < bytes.len() && bytes[p].is_ascii_digit() {
+                    v = v.wrapping_mul(10).wrapping_add((bytes[p] - b'0') as i32);
+                    p += 1;
+                }
+                if p > s { return Some(if neg { -v } else { v }); }
+            }
+        }
+        i += 1;
+    }
+    None
 }
 
-fn parse_ios_json(json_text: &str, interactive_only: bool) -> Vec<UiElement> {
-    let mut elements = Vec::new();
+fn parse_ios_json<'a>(json_text: &'a str, interactive_only: bool) -> Vec<UiElement<'a>> {
+    let mut elements = Vec::with_capacity(128);
     let mut idx = 1usize;
     let mut depth = 0i32;
     let mut in_str = false;
@@ -196,12 +307,12 @@ fn parse_ios_json(json_text: &str, interactive_only: bool) -> Vec<UiElement> {
                 if depth == 0 {
                     if let Some(start) = obj_start.take() {
                         let obj = &json_text[start..=i];
-                        let role_raw = extract_json_str(obj, "role").to_lowercase();
-                        let role = if role_raw.contains("textfield") {
+                        let role_raw = extract_json_str(obj, "role");
+                        let role = if role_raw.eq_ignore_ascii_case("AXTextField") || role_raw.contains("TextField") || role_raw.contains("textfield") {
                             "input"
-                        } else if role_raw.contains("button") {
+                        } else if role_raw.eq_ignore_ascii_case("AXButton") || role_raw.contains("Button") || role_raw.contains("button") {
                             "button"
-                        } else if role_raw.contains("statictext") {
+                        } else if role_raw.eq_ignore_ascii_case("AXStaticText") || role_raw.contains("StaticText") || role_raw.contains("statictext") {
                             "text"
                         } else {
                             "view"
@@ -222,8 +333,8 @@ fn parse_ios_json(json_text: &str, interactive_only: bool) -> Vec<UiElement> {
                         if interactive_only && !clickable { continue; }
                         let b = [x, y, x + w, y + h];
                         elements.push(UiElement {
-                            ref_id: format!("@e{}", idx),
-                            role: role.to_string(),
+                            idx,
+                            role,
                             id,
                             label,
                             bounds: b,
@@ -332,17 +443,20 @@ fn cmd_ui_snapshot(args: &[String]) {
         die("Missing --target");
     }
     let plat = detect_platform(&target, platform.as_deref());
-    let elements = if let Some(xml_path) = from_xml {
-        let text = fs::read_to_string(&xml_path).unwrap_or_else(|e| die(&e.to_string()));
-        parse_android_xml(&text, interactive)
+    let raw_storage: String;
+    let is_json: bool;
+    if let Some(xml_path) = from_xml {
+        raw_storage = fs::read_to_string(&xml_path).unwrap_or_else(|e| die(&e.to_string()));
+        is_json = false;
     } else if let Some(json_path) = from_json {
-        let text = fs::read_to_string(&json_path).unwrap_or_else(|e| die(&e.to_string()));
-        parse_ios_json(&text, interactive)
+        raw_storage = fs::read_to_string(&json_path).unwrap_or_else(|e| die(&e.to_string()));
+        is_json = true;
     } else if plat == "android" {
         let adb = find_android_tool("adb").unwrap_or_else(|| die("adb not found"));
         let out = Command::new(adb).args(["-s", &target, "exec-out", "uiautomator", "dump", "/dev/tty"]).output()
             .unwrap_or_else(|e| die(&e.to_string()));
-        parse_android_xml(&String::from_utf8_lossy(&out.stdout), interactive)
+        raw_storage = String::from_utf8_lossy(&out.stdout).into_owned();
+        is_json = false;
     } else {
         let cfg = try_load_config();
         let bid = bundle_id.or_else(|| cfg.get("ui", "bundle_id").map(|s| s.to_string()));
@@ -350,26 +464,45 @@ fn cmd_ui_snapshot(args: &[String]) {
         if mode == "cli" {
             let out = Command::new(&drv).args(["describe-ui", "--udid", &target, "--json"]).output()
                 .unwrap_or_else(|e| die(&e.to_string()));
-            parse_ios_json(&String::from_utf8_lossy(&out.stdout), interactive)
+            raw_storage = String::from_utf8_lossy(&out.stdout).into_owned();
         } else {
             let path = match bid {
                 Some(b) => format!("/snapshot?bundleId={}", b),
                 None => "/snapshot".to_string(),
             };
-            let raw = xctest_http(&drv, "GET", &path, None);
-            parse_ios_json(&raw, interactive)
+            raw_storage = xctest_http(&drv, "GET", &path, None);
         }
+        is_json = true;
+    }
+    let elements = if is_json {
+        parse_ios_json(&raw_storage, interactive)
+    } else {
+        parse_android_xml(&raw_storage, interactive)
     };
 
     save_refs(&target, &elements);
+    let stdout = io::stdout();
+    let mut out = BufWriter::with_capacity(64 * 1024, stdout.lock());
     for e in &elements {
-        let mut parts = vec![format!("{:<4}", e.ref_id), format!("[{}]", e.role)];
-        if !e.id.is_empty() { parts.push(format!("id=\"{}\"", e.id)); }
-        if !e.label.is_empty() { parts.push(format!("label=\"{}\"", e.label)); }
-        parts.push(format!("bounds=[{},{},{},{}]", e.bounds[0], e.bounds[1], e.bounds[2], e.bounds[3]));
-        if !e.enabled { parts.push("(disabled)".into()); }
-        println!("{}", parts.join(" "));
+        let pad = if e.idx < 10 { "  " } else if e.idx < 100 { " " } else { "" };
+        let _ = write!(out, "@e{}{} [{}]", e.idx, pad, e.role);
+        if !e.id.is_empty() {
+            let _ = write!(out, " id=\"{}\"", e.id);
+        }
+        if !e.label.is_empty() {
+            let _ = write!(out, " label=\"{}\"", e.label);
+        }
+        let _ = write!(
+            out,
+            " bounds=[{},{},{},{}]",
+            e.bounds[0], e.bounds[1], e.bounds[2], e.bounds[3]
+        );
+        if !e.enabled {
+            let _ = out.write_all(b" (disabled)");
+        }
+        let _ = out.write_all(b"\n");
     }
+    let _ = out.flush();
 }
 
 fn find_yubi() -> Option<String> {

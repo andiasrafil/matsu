@@ -1,11 +1,11 @@
 # matsu (松)
 
-**The zero-dependency Rust rewrite of [`bonsai`](https://github.com/andiasrafil/bonsai)** — named after the Japanese Black Pine bonsai, built for rock-solid speed (`~480 KB` single binary, zero external crates).
+**The zero-dependency Rust rewrite of [`bonsai`](https://github.com/andiasrafil/bonsai)** — named after the Japanese Black Pine bonsai, built for rock-solid speed (`554 KB` single binary, zero external crates, native `clonefile(2)` / `statvfs(2)` syscalls & pure-Rust `.git` / `.git/index` reader).
 
-- **Git Worktree Manager:** Isolated worktrees, deterministic `BONSAI_PORT`, `.worktreeinclude`, `bonsai.yaml` + `bonsai.local.yaml`, `freeze`/`gc` disk reclamation.
-- **APFS Copy-on-Write Cache (`cache clone`):** Clone 500 MB build artifacts in `~64 ms` with `0 MB` extra disk space.
-- **Sentei (剪定) Parallel Simulators (`sim sentei`):** Auto-delegates to `yubi sentei` when installed — live iOS daemon pruning (`--profile yubi`, no reboot needed), pre-boot `disabled.plist`, Android `-read-only` + QuickBoot golden snapshots, and before→after RAM telemetry.
-- **Native [`yubi`](https://github.com/andiasrafil/yubi) UI Automation Integration:** Automatically delegates `matsu ui tap / swipe / type / snapshot` to `yubi` when installed in `PATH` (`49.9 ms` iOS tap, `14.7 ms` Android tap), with automatic fallback to built-in `adb` / XCTest HTTP driver.
+- **Git Worktree Manager (Zero-Spawn Git Discovery):** Pure-Rust `.git` / `.git/index` v2/v3 reader + native `statvfs(2)` + parallel worktree inspection (`worktree list` in **`4.56 ms`**, `--fast` in **`2.89 ms`**, `doctor` in **`2.94 ms`**).
+- **APFS Copy-on-Write Cache (`cache clone`):** Direct macOS `clonefile(2)` syscall (zero `cp` fork/exec) — clones 200 MB in **`3.02 ms`** with `0 MB` extra disk space.
+- **Sentei (剪定) Parallel Simulators (`sim sentei`):** Auto-delegates to `yubi sentei` when installed — live iOS daemon pruning (`--profile yubi`, no reboot needed), pre-boot `disabled.plist`, Android `-read-only` + QuickBoot golden snapshots, and APFS CoW cloning (`yubi sentei clone`).
+- **Native [`yubi`](https://github.com/andiasrafil/yubi) UI Automation Integration:** Zero-allocation byte-slice XML parser (`25,000` nodes in **`13.59 ms`**) and automatic delegation of `matsu ui tap / swipe / type / snapshot` to `yubi` v0.6.0 (`40.4 ms` iOS tap, `9.5–18.3 ms` Android tap via direct QEMU TCP).
 
 ## Side-by-Side Live Video Comparison (25-Step iPhone 16 E2E Flow via `yubi`)
 
@@ -15,15 +15,28 @@
 
 [Watch full-resolution MP4](https://github.com/andiasrafil/yubi/raw/main/assets/xctest-vs-yubi-vs-akayubi.mp4)
 
-## Measured Speedup vs Bash+Python `bonsai`
+## Measured Speedups (Apple Silicon Mac)
 
-| Operation | `bonsai` (Bash+Python) | `matsu` (Rust) | Speedup |
+### v0.3.0 Hyper-Optimization (Zero-Spawn Git + `clonefile(2)` + `statvfs(2)` + Zero-Alloc XML)
+
+| Operation | `matsu` v0.1 | **`matsu` v0.3.0** | Speedup |
 |---|---:|---:|---:|
-| **`version`** (startup) | `7.15 ms` | **`2.21 ms`** | **3.2x** |
-| **`worktree list`** (5 worktrees) | `201.0 ms` | **`70.8 ms`** | **2.8x** |
-| **`sim sentei --dry-run`** | `59.2 ms` | **`16.8 ms`** | **3.5x** |
-| **`ui snapshot`** (500-node Android XML) | `69.03 ms` | **`3.86 ms`** | **17.9x** |
-| **Live Android `tap @e1`** | `161.8 ms` | **`37.0 ms`** (`14.7 ms` w/ `yubi` daemon) | **4.4x–11x** |
+| **`worktree list --fast`** | `65.39 ms` | **`2.89 ms`** | **22.6×** |
+| **`worktree list`** *(full state + size)* | `65.27 ms` | **`4.56 ms`** | **14.3×** |
+| **`doctor`** | `23.93 ms` | **`2.94 ms`** | **8.15×** |
+| **`worktree path main`** | `21.82 ms` | **`2.84 ms`** | **7.67×** |
+| **`ui snapshot`** *(25,000-node XML)* | `70.45 ms` | **`13.59 ms`** | **5.18×** |
+| **`ui snapshot`** *(10,000-node XML)* | `30.28 ms` | **`7.29 ms`** | **4.15×** |
+| **`cache clone`** *(200 MB APFS CoW)* | `5.25 ms` | **`3.02 ms`** | **1.74×** |
+
+### vs Bash+Python `bonsai`
+
+| Operation | `bonsai` (Bash+Python) | **`matsu` v0.3.0** (Rust) | Speedup |
+|---|---:|---:|---:|
+| **`version`** (startup) | `7.15 ms` | **`2.21 ms`** | **3.2×** |
+| **`worktree list`** | `201.0 ms` | **`4.56 ms`** (`2.89 ms` `--fast`) | **44×–69×** |
+| **`ui snapshot`** *(500-node Android XML)* | `69.03 ms` | **`4.23 ms`** | **16.3×** |
+| **Live Android `tap`** *(w/ `yubi` v0.6.0)* | `161.8 ms` | **`18.3 ms`** (`9.5 ms` MCP) | **8.8×–17×** |
 
 ## Build & Install
 
