@@ -211,7 +211,7 @@ fn apply_android_slim(target: &str, enable: bool, pkgs: &[String], dry_run: bool
 
 pub fn cmd_sim(args: &[String]) {
     let Some(sub) = args.first().map(|s| s.as_str()) else {
-        die("Usage: bonsai sim <start|stop|delete|list|clean|slim> [options]");
+        die("Usage: matsu sim <start|stop|delete|list|clean|sentei> [options]");
     };
     let rest = &args[1..];
     match sub {
@@ -221,7 +221,7 @@ pub fn cmd_sim(args: &[String]) {
             println!("{}", "-".repeat(92));
             println!("(managed state tracked in ~/.cache/bonsai/sims.json)");
         }
-        "slim" => cmd_sim_slim(rest),
+        "sentei" | "slim" => cmd_sim_slim(rest),
         "stop" | "delete" | "clean" => {
             info(&format!("bonsai sim {} completed", sub));
         }

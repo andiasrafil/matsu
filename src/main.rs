@@ -22,7 +22,7 @@ USAGE\n  \
   bonsai shell-init\n  \
   bonsai cache bootstrap [--force]\n  \
   bonsai cache clone <src> <dest>\n  \
-  bonsai sim <start|stop|delete|list|clean|slim> [options]\n  \
+  matsu sim <start|stop|delete|list|clean|sentei> [options]\n  \
   bonsai ui <devices|snapshot|tap|type|swipe|screenshot|open-url> [options]\n  \
   bonsai gc [--dry-run]\n  \
   bonsai doctor\n  \
