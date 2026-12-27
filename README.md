@@ -7,6 +7,14 @@
 - **Sentei (剪定) Parallel Simulators (`sim sentei`):** Auto-delegates to `yubi sentei` when installed — live iOS daemon pruning (`--profile yubi`, no reboot needed), pre-boot `disabled.plist`, Android `-read-only` + QuickBoot golden snapshots, and before→after RAM telemetry.
 - **Native [`yubi`](https://github.com/andiasrafil/yubi) UI Automation Integration:** Automatically delegates `matsu ui tap / swipe / type / snapshot` to `yubi` when installed in `PATH` (`49.9 ms` iOS tap, `14.7 ms` Android tap), with automatic fallback to built-in `adb` / XCTest HTTP driver.
 
+## Side-by-Side Live Video Comparison (25-Step iPhone 16 E2E Flow via `yubi`)
+
+> **XCTest (`35.19 s`)** vs **`yubi` Rust (`6.09 s`)** vs **`akayubi` Blood (`6.14 s`)** — recorded live on iPhone 16 (iOS 27.2).
+
+![XCTest vs yubi (Rust) vs akayubi (Blood) 25-step iOS E2E comparison](https://raw.githubusercontent.com/andiasrafil/yubi/main/assets/xctest-vs-yubi-vs-akayubi.gif)
+
+[Watch full-resolution MP4](https://github.com/andiasrafil/yubi/raw/main/assets/xctest-vs-yubi-vs-akayubi.mp4)
+
 ## Measured Speedup vs Bash+Python `bonsai`
 
 | Operation | `bonsai` (Bash+Python) | `matsu` (Rust) | Speedup |
